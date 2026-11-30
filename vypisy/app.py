@@ -1764,6 +1764,10 @@ def split_csas_transaction_blocks(lines: List[str]) -> List[List[str]]:
             break
         if any(line.startswith(p) for p in skip_prefixes):
             continue
+        # Interní kontrolní kódy v zápatí strany, např.
+        # "1148901850000000|___|C_K|96|7/2/9992/..." — bez mezer, mnoho svislítek
+        if " " not in line and line.count("|") >= 3:
+            continue
         if is_csas_start_line(line):
             if current:
                 blocks.append(current)
@@ -1903,6 +1907,10 @@ def parse_csas_block(block: List[str], poradi: int, rok: str, mesic: str, typ_do
     vs = first.get("vs") or ""
     typ = first.get("typ") or ""
     lines = [normalize_spaces(x).replace(";", ",") for x in block[1:] if normalize_spaces(x)]
+    # "okamžitá" na dalším řádku patří k typu ("Tuzemská odchozí úhrada okamžitá")
+    if lines and lines[0].lower() == "okamžitá":
+        typ = f"{typ} okamžitá".strip()
+        lines = lines[1:]
     nazev_protiuctu = ""
     detail_texts = []
     ks = ""
@@ -2264,7 +2272,7 @@ def main():
         </div>
         <div>
             <p class="header-app">PDF výpis → ABRA Flexi</p>
-            <p class="header-ver">v6.4 · ČS · ČSOB · RB · Fio · Moneta · Air Bank · KB</p>
+            <p class="header-ver">v6.5 · ČS · ČSOB · RB · Fio · Moneta · Air Bank · KB</p>
         </div>
     </div>
     """, unsafe_allow_html=True)
