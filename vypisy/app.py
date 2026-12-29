@@ -55,6 +55,8 @@ def detect_bank(text: str) -> str:
 
 def _detect_bank_in(text: str) -> str:
     upper = text.upper()
+    if "WOOD RETAIL INVESTMENTS" in upper and "PROVEDENÉ TRANSAKCE" in upper:
+        return "Portu"
     if "ČESKOSLOVENSKÁ OBCHODNÍ BANKA" in upper or "CSOB" in upper or "ČSOB" in upper:
         return "ČSOB"
     if "RAIFFEISENBANK" in upper or "RAIFFEISEN BANK" in upper:
@@ -2081,29 +2083,336 @@ def parse_transactions(text: str, banka: str, meta: Dict[str, str], typ_dokladu:
     return rows, skipped
 
 
-def rows_to_csv_bytes(rows: List[Dict[str, str]]) -> bytes:
-    # Detekujeme zda jsou v datech cizí měna
-    meny = {r.get("Měna", "CZK") for r in rows}
-    ma_cizi_menu = bool(meny - {"CZK"})
 
-    if ma_cizi_menu:
-        # Pro cizí měnu použijeme sloupec "Osvob., bez DPH [měna]"
-        castka_sloupec = "Osvob., bez DPH [měna]"
-        fieldnames = ["Interní číslo", "Typ dokladu", "Bank.účet", "Typ pohybu", "Vystaveno",
-                      castka_sloupec, "Měna", "Variabilní symbol", "Popis"]
-        # Přejmenujeme klíč v každém řádku
-        rows_out = []
-        for r in rows:
-            row2 = dict(r)
-            row2[castka_sloupec] = row2.pop("Částka osvob. bez DPH [Kč]")
-            rows_out.append(row2)
+# ---------------- Portu (WOOD Retail Investments) ----------------
+# Výpis investiční platformy: více portfolií, obchody v EUR/USD/CZK.
+# Tabulky mají víceřádkové buňky, proto se čte podle pozic slov (sloupců), ne z prostého textu.
+
+_DATUM_RE = re.compile(r"^\d{2}\.\d{2}\.\d{4}$")
+_CAS_RE = re.compile(r"^\d{1,2}:\d{2}$")
+_MENA_RE = re.compile(r"^[A-Z]{3}$")
+_PODSEKCE = ("Vklady", "Výběry", "Připsané dividendy a úroky", "Provedené obchody",
+             "Obchody měnového zajištění", "Forexové obchody", "Převody", "Poplatky")
+
+
+def _portu_lines(pdf_bytes):
+    """Řádky PDF s pozicemi slov: [{'page','top','text','words'}]."""
+    out = []
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for pi, page in enumerate(pdf.pages):
+            words = sorted(page.extract_words(x_tolerance=1.5), key=lambda w: w["top"])
+            skupiny, cur = [], []
+            for w in words:
+                if cur and abs(w["top"] - cur[0]["top"]) > 3:
+                    skupiny.append(cur); cur = []
+                cur.append(w)
+            if cur:
+                skupiny.append(cur)
+            for g in skupiny:
+                g = sorted(g, key=lambda w: w["x0"])
+                out.append({"page": pi, "top": g[0]["top"], "words": g,
+                            "text": " ".join(w["text"] for w in g)})
+    return out
+
+
+def _cisla(tokens):
+    """Spojí tokeny s mezerami tisíců: ['19','017,9522','1,22'] -> ['19 017,9522','1,22']."""
+    out, cur = [], []
+    for t in tokens:
+        cur.append(t)
+        if "," in t:
+            out.append(" ".join(cur)); cur = []
+    return out, cur
+
+
+def _f(s):
+    return float(s.replace(" ", "").replace(",", "."))
+
+
+def _je_paticka(ln):
+    t = ln["text"]
+    return (t.startswith("WOOD Retail Investments a.s.,") or t.startswith("IČ: 17818834")
+            or re.fullmatch(r"\d{2}", t) is not None
+            or re.fullmatch(r", \d{2}\.\d{2}\.\d{4} - \d{2}\.\d{2}\.\d{4}", t) is not None)
+
+
+def parse_portu(pdf_bytes):
+    """Vrátí (meta, polozky, nezpracovano).
+    polozka: dict(portfolio, druh, datum 'YYYY-MM-DD', typ 'prijem'/'vydej', castka float, mena,
+                  instrument, symbol, kusy, cena, popis_extra)"""
+    lines = _portu_lines(pdf_bytes)
+    full = "\n".join(l["text"] for l in lines)
+    meta = {"rok": "", "mesic": "", "ucet_pdf": "", "nazev_uctu": "", "cislo_vypisu": ""}
+    m = re.search(r"(\d{2})\.(\d{2})\.(\d{4})\s*-\s*(\d{2})\.(\d{2})\.(\d{4})", full)
+    if m:
+        meta["mesic"], meta["rok"] = m.group(5), m.group(6)
+    m = re.search(r"Výpis č\.:\s*(\d{4})/(\d+)", full)
+    if m:
+        meta["cislo_vypisu"] = m.group(2)
+    m = re.search(r"Číslo dokladu:\s*(\d+)", full)
+    if m:
+        meta["ucet_pdf"] = m.group(1)
+    m = re.search(r"Jméno majitele:\s*([^\n]+)", full)
+    if m:
+        meta["nazev_uctu"] = m.group(1).strip()
+
+    # --- Názvy portfolií z I. Přehled účtu (podle sloupce "Název investice") ---
+    portfolia = []
+    x_nazev = x_vs = None
+    in_prehled = False
+    for ln in lines:
+        if ln["text"].startswith("I. Přehled účtu") and ln["page"] > 0:
+            in_prehled = True; continue
+        if in_prehled and ln["text"].startswith("II. Zůstatky"):
+            break
+        if not in_prehled:
+            continue
+        ws = ln["words"]
+        if ws[0]["text"] == "Produkt":
+            for i, w in enumerate(ws):
+                if w["text"] == "Název":
+                    x_nazev = w["x0"]
+                if w["text"] == "Variabilní":
+                    x_vs = w["x0"]
+            continue
+        if x_nazev and x_vs and any(re.fullmatch(r"\d{6,10}", w["text"]) for w in ws):
+            nazev = " ".join(w["text"] for w in ws if x_nazev - 2 <= w["x0"] < x_vs - 2)
+            if nazev:
+                portfolia.append(nazev)
+    meta["portfolia"] = portfolia
+
+    # --- III. Provedené transakce ---
+    polozky, nezpracovano, info = [], [], []
+    start = None
+    for i, ln in enumerate(lines):
+        if ln["text"].startswith("III. Provedené transakce") and ln["page"] > 0:
+            start = i; break
+    if start is None:
+        return meta, polozky, ["Nenalezena sekce III. Provedené transakce"], info
+
+    portfolio = ""
+    podsekce = ""
+    sloupce = {}
+    obchody = []        # kotvy obchodů v aktuální podsekci: dict s 'ln' a fragmenty
+    fragmenty = []      # (ln) řádky bez data v podsekci obchodů
+    poplatky_akt = None
+
+    def uzavri_obchody():
+        nonlocal obchody, fragmenty
+        if not obchody:
+            fragmenty = []; return
+        xs, xi, xm = sloupce.get("Symbol", 0), sloupce.get("Instrument", 0), sloupce.get("Měna", 9999)
+        for fr in fragmenty:
+            kandidati = [o for o in obchody if o["ln"]["page"] == fr["page"]]
+            if not kandidati:
+                continue
+            o = min(kandidati, key=lambda o: abs(o["ln"]["top"] - fr["top"]))
+            if abs(o["ln"]["top"] - fr["top"]) > 14:
+                continue
+            o["frag"].append(fr)
+        for o in obchody:
+            sym, ins = [], []
+            for src in sorted([o["ln"]] + o["frag"], key=lambda l: l["top"]):
+                for w in src["words"]:
+                    if src is o["ln"] and w in o["pevne"]:
+                        continue
+                    if w["x0"] >= xm - 2:
+                        continue
+                    (ins if w["x0"] >= xi - 2 else sym if w["x0"] >= xs - 2 else []).append(w["text"])
+            o["polozka"]["symbol"] = " ".join(sym)
+            o["polozka"]["instrument"] = " ".join(ins)
+            polozky.append(o["polozka"])
+        obchody, fragmenty = [], []
+
+    def uzavri_poplatky():
+        nonlocal poplatky_akt
+        if poplatky_akt and poplatky_akt.get("celkem") is not None:
+            c = poplatky_akt["celkem"]
+            polozky.append({"portfolio": portfolio_pop, "druh": "Poplatky", "datum": poplatky_akt["datum"],
+                            "typ": "vydej" if c >= 0 else "prijem", "castka": abs(c),
+                            "mena": poplatky_akt["mena"], "instrument": "", "symbol": "",
+                            "popis_extra": poplatky_akt.get("obdobi", "")})
+        poplatky_akt = None
+
+    portfolio_pop = ""
+    for ln in lines[start + 1:]:
+        t = ln["text"]
+        if t.startswith("IV. Peněženka"):
+            break
+        if _je_paticka(ln):
+            continue
+        if t in portfolia:
+            uzavri_obchody(); uzavri_poplatky()
+            portfolio, podsekce = t, ""
+            continue
+        if t in _PODSEKCE:
+            uzavri_obchody(); uzavri_poplatky()
+            podsekce = t
+            if t == "Poplatky":
+                poplatky_akt = {"datum": "", "mena": "CZK", "celkem": None}
+                portfolio_pop = portfolio
+            continue
+        if t == "Žádné záznamy":
+            continue
+        ws = ln["words"]
+        prvni = ws[0]["text"]
+
+        if podsekce == "Provedené obchody":
+            if prvni == "Datum" and any(w["text"] == "Instrument" for w in ws):
+                for w in ws:
+                    if w["text"] in ("Symbol", "Instrument", "Měna"):
+                        sloupce[w["text"]] = w["x0"]
+                continue
+            if any(w["text"] in ("Kusy", "Pozice", "instrumentu)", "(měna", "Hodnota") for w in ws) and not _DATUM_RE.match(prvni):
+                continue
+            if _DATUM_RE.match(prvni) and len(ws) > 3 and _CAS_RE.match(ws[1]["text"]):
+                typ_obch = ws[2]["text"]
+                # měna = 3písmenný token ve sloupci Měna
+                xm = sloupce.get("Měna", 0)
+                mena_w = next((w for w in ws[3:] if _MENA_RE.match(w["text"]) and abs(w["x0"] - xm) < 8), None)
+                if not mena_w:
+                    nezpracovano.append(f"{portfolio}: {t}"); continue
+                idx = ws.index(mena_w)
+                cisla, zbytek = _cisla([w["text"] for w in ws[idx + 1:]])
+                if len(cisla) != 3 or zbytek:
+                    nezpracovano.append(f"{portfolio}: {t}"); continue
+                kusy, cena, hodnota = cisla
+                d = prvni
+                pol = {"portfolio": portfolio, "druh": typ_obch, "datum": f"{d[6:10]}-{d[3:5]}-{d[0:2]}",
+                       "typ": "vydej" if typ_obch.lower().startswith("nákup") else "prijem",
+                       "castka": abs(_f(hodnota)), "mena": mena_w["text"], "kusy": kusy, "cena": cena,
+                       "popis_extra": ""}
+                if not (typ_obch.lower().startswith("nákup") or typ_obch.lower().startswith("prodej")):
+                    nezpracovano.append(f"{portfolio}: neznámý typ obchodu '{typ_obch}': {t}"); continue
+                obchody.append({"ln": ln, "frag": [], "polozka": pol,
+                                "pevne": ws[:3] + ws[idx:]})
+            else:
+                fragmenty.append(ln)
+            continue
+
+        if podsekce in ("Vklady", "Výběry", "Připsané dividendy a úroky"):
+            if prvni in ("Datum", "Celkem"):
+                continue
+            m = re.match(r"^(\d{2})\.(\d{2})\.(\d{4})\s+(.+?)\s+(-?\d{1,3}(?: \d{3})*,\d{2})\s+([A-Z]{3})$", t)
+            if m:
+                c = _f(m.group(5))
+                prijem = (podsekce != "Výběry") == (c >= 0)
+                polozky.append({"portfolio": portfolio, "druh": {"Vklady": "Vklad", "Výběry": "Výběr"}.get(podsekce, "Dividenda/úrok"),
+                                "datum": f"{m.group(3)}-{m.group(2)}-{m.group(1)}",
+                                "typ": "prijem" if prijem else "vydej", "castka": abs(c), "mena": m.group(6),
+                                "instrument": "", "symbol": "", "popis_extra": m.group(4)})
+            elif _DATUM_RE.match(prvni):
+                nezpracovano.append(f"{portfolio} / {podsekce}: {t}")
+            continue
+
+        if podsekce == "Poplatky":
+            if prvni == "Datum":
+                continue
+            if prvni == "Celkem":
+                m = re.match(r"^Celkem\s+(-?\d{1,3}(?: \d{3})*,\d{2})\s+([A-Z]{3})$", t)
+                if m and poplatky_akt is not None:
+                    poplatky_akt["celkem"] = _f(m.group(1)); poplatky_akt["mena"] = m.group(2)
+                continue
+            m = re.match(r"^(\d{2})\.(\d{2})\.(\d{4})\s+(\d{1,2} - \d{4})\s", t)
+            if m and poplatky_akt is not None:
+                if not poplatky_akt["datum"]:
+                    poplatky_akt["datum"] = f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+                    poplatky_akt["obdobi"] = m.group(4).replace(" ", "")
+            continue
+
+        if podsekce in ("Forexové obchody", "Obchody měnového zajištění", "Převody"):
+            if _DATUM_RE.match(prvni):
+                info.append(f"{portfolio} / {podsekce}: {t}")
+            continue
+
+    uzavri_obchody(); uzavri_poplatky()
+    return meta, polozky, nezpracovano, info
+
+
+
+
+# Výchozí předkontace (Protiúčet) pro Portu — upravitelné v aplikaci
+PORTU_PROTIUCET_VYCHOZI = {
+    "Portfolio 10": "063101", "Portfolio 1": "063103", "Portfolio 5": "063102",
+    "Portfolio 7": "063104", "Portfolio 8": "063105", "Portfolio 1 202510": "063106",
+    "Crypto investice 2025": "063201", "Crypto 202510": "063202",
+    "WOOD realitní fond": "063301",
+    "*Vklady a výběry": "261001", "*Poplatky": "568201",
+}
+
+
+def portu_rows(meta, polozky, typ_dokladu, bankovni_ucet):
+    ucet_id = meta.get("ucet_pdf") or "PORTU"
+    yy = int(meta["rok"]) % 100
+    mm = int(meta["mesic"])
+    rows = []
+    for i, p in enumerate(polozky, start=1):
+        druh = p["druh"]
+        # Popis: instrument (příp. druh pohybu) – portfolio – detaily
+        if druh in ("Nákup", "Prodej"):
+            casti = [p["instrument"], p["portfolio"], druh, p["symbol"],
+                     f"{p['kusy']} ks à {p['cena']} {p['mena']}"]
+        elif druh == "Poplatky":
+            casti = [f"Poplatky {p['portfolio']}", p.get("popis_extra", "")]
+        else:
+            casti = [p.get("popis_extra") or druh, p["portfolio"]]
+        popis = " | ".join(c for c in casti if c)
+        rows.append({
+            "Interní číslo": f"PT-{ucet_id[-6:]}-{yy:02d}-{mm:02d}-{i:03d}",
+            "Typ dokladu": typ_dokladu,
+            "Bank.účet": bankovni_ucet,
+            "Typ pohybu": "typPohybu.prijem" if p["typ"] == "prijem" else "typPohybu.vydej",
+            "Vystaveno": p["datum"],
+            "Částka osvob. bez DPH [Kč]": f"{p['castka']:.2f}",
+            "Měna": p["mena"],
+            "Variabilní symbol": "",
+            "Popis": truncate_text(popis.replace(";", ","), 255),
+            "_portfolio": p["portfolio"],
+            "_druh": druh,
+        })
+    return rows
+
+
+def portu_protiucet_klic(r):
+    if r.get("_druh") in ("Vklad", "Výběr"):
+        return "*Vklady a výběry"
+    if r.get("_druh") == "Poplatky":
+        return "*Poplatky"
+    return r.get("_portfolio", "")
+
+
+def rows_to_csv_bytes(rows: List[Dict[str, str]]) -> bytes:
+    KC, MENA = "Částka osvob. bez DPH [Kč]", "Osvob., bez DPH [měna]"
+    meny = {r.get("Měna", "CZK") for r in rows}
+    cizi = bool(meny - {"CZK"})
+    smisene = cizi and "CZK" in meny
+    if not cizi:
+        castky = [KC]
+    elif not smisene:
+        castky = [MENA]
     else:
-        fieldnames = ["Interní číslo", "Typ dokladu", "Bank.účet", "Typ pohybu", "Vystaveno",
-                      "Částka osvob. bez DPH [Kč]", "Měna", "Variabilní symbol", "Popis"]
-        rows_out = rows
+        # Smíšené měny (např. Portu): CZK řádky v Kč, cizoměnové v [měna]
+        castky = [KC, MENA]
+    fieldnames = ["Interní číslo", "Typ dokladu", "Bank.účet", "Typ pohybu", "Vystaveno",
+                  *castky, "Měna", "Variabilní symbol", "Popis"]
+    if any(r.get("Protiúčet") for r in rows):
+        fieldnames.append("Protiúčet")
+    rows_out = []
+    for r in rows:
+        row2 = {k: v for k, v in r.items() if not k.startswith("_")}
+        castka = row2.pop(KC)
+        je_cizi = row2.get("Měna", "CZK") != "CZK"
+        if castky == [KC]:
+            row2[KC] = castka
+        elif castky == [MENA]:
+            row2[MENA] = castka
+        else:
+            row2[KC] = "" if je_cizi else castka
+            row2[MENA] = castka if je_cizi else ""
+        rows_out.append(row2)
 
     output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=fieldnames, delimiter=";")
+    writer = csv.DictWriter(output, fieldnames=fieldnames, delimiter=";", extrasaction="ignore")
     writer.writeheader()
     writer.writerows(rows_out)
     return ("\ufeff" + output.getvalue()).encode("utf-8")
@@ -2118,6 +2427,17 @@ def zpracuj_pdf(nazev_souboru: str, pdf_bytes: bytes, typ_dokladu: str, bankovni
         vysl["banka"] = banka
         if banka == "Neznámá":
             vysl["chyba"] = "Nepodporovaná banka"
+            return vysl
+        if banka == "Portu":
+            meta, polozky, nezprac, info = parse_portu(pdf_bytes)
+            vysl["meta"], vysl["info"], vysl["nezpracovano"] = meta, info, nezprac
+            vysl["skipped"] = len(nezprac)
+            if not meta.get("rok") or not meta.get("mesic"):
+                vysl["chyba"] = "Nepodařilo se zjistit rok nebo měsíc"
+                return vysl
+            vysl["rows"] = portu_rows(meta, polozky, typ_dokladu, bankovni_ucet)
+            if not vysl["rows"]:
+                vysl["chyba"] = "Nepodařilo se zpracovat žádné položky"
             return vysl
         meta = extract_statement_meta(text, banka)
         vysl["meta"] = meta
@@ -2164,6 +2484,28 @@ def poradi_klic(v: Dict) -> Tuple:
 
 def _fmt_kc(x: float) -> str:
     return f"{x:,.2f}".replace(",", " ")
+
+
+def _soucty_dle_meny(rows: List[Dict]) -> Dict[str, Tuple[float, float]]:
+    out = {}
+    for r in rows:
+        m = r.get("Měna", "CZK")
+        pr, vy = out.get(m, (0.0, 0.0))
+        c = float(r["Částka osvob. bez DPH [Kč]"])
+        if r["Typ pohybu"] == "typPohybu.prijem":
+            pr += c
+        else:
+            vy += c
+        out[m] = (pr, vy)
+    return out
+
+
+def _soucty_txt(rows: List[Dict], idx: int, sep: str = ", ") -> str:
+    d = _soucty_dle_meny(rows)
+    if set(d) <= {"CZK"}:
+        return _fmt_kc(d.get("CZK", (0.0, 0.0))[idx])
+    casti = [f"{_fmt_kc(v[idx])} {m}" for m, v in sorted(d.items()) if v[idx]]
+    return sep.join(casti) if casti else "0.00"
 
 
 def _soucty(rows: List[Dict]) -> Tuple[float, float]:
@@ -2272,7 +2614,7 @@ def main():
         </div>
         <div>
             <p class="header-app">PDF výpis → ABRA Flexi</p>
-            <p class="header-ver">v6.5 · ČS · ČSOB · RB · Fio · Moneta · Air Bank · KB</p>
+            <p class="header-ver">v7.0 · ČS · ČSOB · RB · Fio · Moneta · Air Bank · KB · Portu</p>
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -2397,7 +2739,7 @@ def main():
             "nahrajte každý účet zvlášť (nebo použijte CSV jednotlivých výpisů níže)."
         )
     meny = {r.get("Měna", "CZK") for v in ok for r in v["rows"]}
-    if len(meny) > 1:
+    if len(meny) > 1 and not all(v["banka"] == "Portu" for v in ok):
         st.warning(f"⚠️ Dávka obsahuje více měn ({', '.join(sorted(meny))}). Doporučuji importovat každou měnu zvlášť.")
 
     # Mezery v řadě měsíců u jednoho účtu
@@ -2419,7 +2761,6 @@ def main():
     if len(ok) > 1:
         prehled = []
         for poradi, v in enumerate(ok, start=1):
-            pr, vy = _soucty(v["rows"])
             prehled.append({
                 "#": poradi,
                 "Soubor": v["soubor"],
@@ -2427,8 +2768,8 @@ def main():
                 "Účet": v["meta"].get("ucet_pdf", ""),
                 "Období": _obdobi(v["meta"]),
                 "Položek": len(v["rows"]),
-                "Příjmy": _fmt_kc(pr),
-                "Výdaje": _fmt_kc(vy),
+                "Příjmy": _soucty_txt(v["rows"], 0),
+                "Výdaje": _soucty_txt(v["rows"], 1),
                 "Nezprac. bloků": v["skipped"] or "",
             })
         st.markdown("**Pořadí výpisů** (seřazeno chronologicky, nezáleží na pořadí nahrání):")
@@ -2436,8 +2777,48 @@ def main():
 
     rows = [r for v in ok for r in v["rows"]]
     skipped = sum(v["skipped"] for v in ok)
-    df = pd.DataFrame(rows)
-    prijmy, vydaje = _soucty(rows)
+
+    # ---- Portu: informace a předkontace podle portfolia ----
+    portu_rows_ = [r for r in rows if r.get("_druh")]
+    if portu_rows_:
+        for v in ok:
+            for t in v.get("nezpracovano", []):
+                st.warning(f"⚠️ Nezpracovaný řádek ({v['soubor']}): {t}")
+        info = [t for v in ok for t in v.get("info", [])]
+        if info:
+            with st.expander(f"ℹ️ Nezaúčtované řádky Portu ({len(info)}) — směny měn, měnové zajištění, převody"):
+                st.caption("Tyto pohyby se do CSV nedávají (nákupy a prodeje jsou už v měně instrumentu). "
+                           "Pokud je účtujete, doplňte je ručně.")
+                for t in info:
+                    st.text(t)
+
+        st.markdown("**Protiúčet podle portfolia** (Portu) — upravte podle účtového rozvrhu klienta:")
+        klice = []
+        for r in portu_rows_:
+            k = portu_protiucet_klic(r)
+            if k not in klice:
+                klice.append(k)
+        klice.sort(key=lambda k: k.startswith("*"))  # portfolia nahoře, vklady a poplatky dole
+        if "portu_protiucet" not in st.session_state:
+            st.session_state["portu_protiucet"] = dict(PORTU_PROTIUCET_VYCHOZI)
+        mapa = st.session_state["portu_protiucet"]
+        tab = pd.DataFrame([{"Portfolio / druh": k.lstrip("*"), "Protiúčet": mapa.get(k, "")} for k in klice])
+        upraveno = st.data_editor(tab, hide_index=True, use_container_width=True, disabled=["Portfolio / druh"],
+                                  key="portu_editor")
+        for k, (_, radek) in zip(klice, upraveno.iterrows()):
+            mapa[k] = str(radek["Protiúčet"] or "").strip()
+        pridat = st.checkbox("Přidat sloupec Protiúčet do CSV", value=True,
+                             help="Pokud by import ve Flexi sloupec Protiúčet odmítl, odškrtněte.")
+        for r in portu_rows_:
+            r["Protiúčet"] = mapa.get(portu_protiucet_klic(r), "") if pridat else ""
+
+    df = pd.DataFrame([{k: v for k, v in r.items() if not k.startswith("_")} for r in rows])
+    if "Protiúčet" in df.columns and not df["Protiúčet"].astype(bool).any():
+        df = df.drop(columns=["Protiúčet"])
+    jen_czk = {r.get("Měna", "CZK") for r in rows} <= {"CZK"}
+    mena_lbl = "[Kč]" if jen_czk else ""
+    prijmy_txt = _soucty_txt(rows, 0, "<br>")
+    vydaje_txt = _soucty_txt(rows, 1, "<br>")
     banky = sorted({v["banka"] for v in ok})
     banka_txt = ", ".join(banky)
     pocet_txt = f"{len(ok)} výpis" + ("y" if 2 <= len(ok) <= 4 else ("ů" if len(ok) >= 5 else ""))
@@ -2454,12 +2835,12 @@ def main():
             <div style="font-size:22px; font-weight:600; color:#1a3a5c;">{len(df)}</div>
         </div>
         <div style="background:#f0f7f0; border-radius:8px; padding:0.75rem 1rem;">
-            <div style="font-size:12px; color:#6b7a8d; margin-bottom:4px;">Příjmy [Kč]</div>
-            <div style="font-size:15px; font-weight:600; color:#1a6e35; word-break:break-all;">{_fmt_kc(prijmy)}</div>
+            <div style="font-size:12px; color:#6b7a8d; margin-bottom:4px;">Příjmy {mena_lbl}</div>
+            <div style="font-size:15px; font-weight:600; color:#1a6e35; word-break:break-all;">{prijmy_txt}</div>
         </div>
         <div style="background:#fff4f4; border-radius:8px; padding:0.75rem 1rem;">
-            <div style="font-size:12px; color:#6b7a8d; margin-bottom:4px;">Výdaje [Kč]</div>
-            <div style="font-size:15px; font-weight:600; color:#a01e1e; word-break:break-all;">{_fmt_kc(vydaje)}</div>
+            <div style="font-size:12px; color:#6b7a8d; margin-bottom:4px;">Výdaje {mena_lbl}</div>
+            <div style="font-size:15px; font-weight:600; color:#a01e1e; word-break:break-all;">{vydaje_txt}</div>
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -2484,6 +2865,17 @@ def main():
         "text/csv",
         use_container_width=True,
     )
+
+    meny_davky = sorted({r.get("Měna", "CZK") for r in rows})
+    if len(meny_davky) > 1:
+        with st.expander("CSV zvlášť podle měny"):
+            st.caption("Pokud má klient ve Flexi pro každou měnu jiný bankovní účet, importujte každou měnu zvlášť "
+                       "(a upravte zkratku Bank.účet v kroku 1).")
+            for mena in meny_davky:
+                rr = [r for r in rows if r.get("Měna", "CZK") == mena]
+                st.download_button(f"{mena} — {len(rr)} položek", rows_to_csv_bytes(rr),
+                                   filename.replace(".csv", f"_{mena}.csv"), "text/csv",
+                                   key=f"dl_mena_{mena}", use_container_width=True)
 
     if len(ok) > 1:
         with st.expander("CSV jednotlivých výpisů zvlášť"):
