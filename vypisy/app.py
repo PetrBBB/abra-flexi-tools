@@ -50,7 +50,26 @@ def detect_bank(text: str) -> str:
     head = _detect_bank_in(text[:1500])
     if head != "Neznámá":
         return head
+    # Silné znaky (BIC, právní název banky v zápatí) — spočítat výskyty v celém textu.
+    # Slabé názvy typu "CSOB" se objevují i v popisech (bankomat "CSOB 1254 BRNO").
+    if "WOOD RETAIL INVESTMENTS" in text.upper() and "PROVEDENÉ TRANSAKCE" in text.upper():
+        return "Portu"
+    skore = {b: sum(text.count(z) for z in znaky) for b, znaky in _BANK_SILNE_ZNAKY.items()}
+    nejlepsi = max(skore, key=skore.get)
+    if skore[nejlepsi] > 0:
+        return nejlepsi
     return _detect_bank_in(text)
+
+
+_BANK_SILNE_ZNAKY = {
+    "Česká spořitelna": ("GIBACZPX", "Česká spořitelna, a.s."),
+    "ČSOB": ("CEKOCZPP", "Československá obchodní banka, a. s.", "Československá obchodní banka, a.s."),
+    "Raiffeisenbank": ("RZBCCZPP", "Raiffeisenbank a.s."),
+    "Fio banka": ("FIOBCZPP", "Fio banka, a.s."),
+    "Komerční banka": ("KOMBCZPP", "Komerční banka, a.s.", "Komerční banka, a. s."),
+    "Air Bank": ("AIRACZPP", "Air Bank a.s."),
+    "Moneta": ("AGBACZPP", "MONETA Money Bank, a.s."),
+}
 
 
 def _detect_bank_in(text: str) -> str:
@@ -2614,7 +2633,7 @@ def main():
         </div>
         <div>
             <p class="header-app">PDF výpis → ABRA Flexi</p>
-            <p class="header-ver">v7.0 · ČS · ČSOB · RB · Fio · Moneta · Air Bank · KB · Portu</p>
+            <p class="header-ver">v7.1 · ČS · ČSOB · RB · Fio · Moneta · Air Bank · KB · Portu</p>
         </div>
     </div>
     """, unsafe_allow_html=True)
